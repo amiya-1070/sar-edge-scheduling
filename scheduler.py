@@ -1,14 +1,16 @@
 import time
 import uuid
+import asyncio
 import threading
-from pathlib import Path
 import mimetypes
 import requests
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+
+from contextlib import asynccontextmanager
+from fastapi import (
+    FastAPI, UploadFile, File, Form, HTTPException
+)
 from starlette.concurrency import run_in_threadpool
 
-
-app = FastAPI(title="SAR Edge Scheduler")
 
 # --------------------------------------------------
 # DEVICE CONFIGURATION
@@ -18,16 +20,33 @@ NODES = {
     "orin-nx": {
         "url": "http://192.168.50.2:8000",
         "available_configs": set(),
-        "reservations": {},
-        "online": False
+        "online": False,
+        "busy": False,
+        "active_tasks": 0,
+        "max_active_tasks": 0,
+        "completed_tasks": 0,
+        "failed_attempts": 0,
+        "total_inference_ms": 0.0,
+        "total_http_ms": 0.0,
+        "total_busy_ms": 0.0,
+        "busy_since": None
     },
     "xavier-nx": {
         "url": "http://192.168.60.2:8000",
         "available_configs": set(),
-        "reservations": {},
-        "online": False
+        "online": False,
+        "busy": False,
+        "active_tasks": 0,
+        "max_active_tasks": 0,
+        "completed_tasks": 0,
+        "failed_attempts": 0,
+        "total_inference_ms": 0.0,
+        "total_http_ms": 0.0,
+        "total_busy_ms": 0.0,
+        "busy_since": None
     }
 }
+
 
 # --------------------------------------------------
 # MODEL QUALITY PROFILES
@@ -51,8 +70,9 @@ QUALITY = {
     ("m", 800): 0.656302
 }
 
+
 # --------------------------------------------------
-# LATENCY PROFILES (milliseconds)
+# CALIBRATED INFERENCE LATENCY (milliseconds)
 # --------------------------------------------------
 
 LATENCY = {
@@ -70,7 +90,7 @@ LATENCY = {
         ("m", 320): 27.677,
         ("m", 480): 30.377,
         ("m", 640): 35.582,
-        ("m", 800): 43.171,
+        ("m", 800): 43.171
     },
 
     "xavier-nx": {
@@ -87,7 +107,7 @@ LATENCY = {
         ("m", 320): 15.662,
         ("m", 480): 23.727,
         ("m", 640): 34.341,
-        ("m", 800): 49.010,
+        ("m", 800): 49.010
     }
 }
 
@@ -98,12 +118,32 @@ COMMUNICATION_MS = {
 }
 
 
+# --------------------------------------------------
+# QUEUE CONFIGURATION
+# --------------------------------------------------
 
-# --------------------------------------------------
-# SYNCHRONIZATION
-# --------------------------------------------------
+MAX_PENDING_TASKS = 100
+HEALTH_REFRESH_INTERVAL = 2.0
+
+central_queue = asyncio.Queue(maxsize=MAX_PENDING_TASKS)
+
+worker_queues = {
+    name: asyncio.Queue()
+    for name in NODES
+}
+
+scheduler_started_monotonic = time.monotonic()
+
+task_registry = {}
+
+node_state_changed = asyncio.Event()
 
 scheduler_lock = threading.RLock()
+
+dispatcher_task = None
+worker_tasks = []
+
+last_health_refresh = 0.0
 
 
 # --------------------------------------------------
@@ -136,46 +176,28 @@ def refresh_nodes():
             node["available_configs"] = set()
 
 
+async def refresh_nodes_if_needed(force=False):
+    global last_health_refresh
+
+    now = time.monotonic()
+
+    if (
+        force
+        or now - last_health_refresh >= HEALTH_REFRESH_INTERVAL
+    ):
+        await run_in_threadpool(refresh_nodes)
+        last_health_refresh = time.monotonic()
+
+
 # --------------------------------------------------
 # CANDIDATE GENERATION
 # --------------------------------------------------
-# --------------------------------------------------
-# RESERVE NODE CAPACITY
-# --------------------------------------------------
 
-def rebuild_reservations(node):
-    """Recalculate queued reservation times while preserving active work."""
-    now = time.monotonic()
-
-    reservations = node["reservations"]
-    ordered = sorted(
-        reservations.items(),
-        key=lambda item: item[1]["start"]
-    )
-
-    previous_finish = now
-
-    for reservation_id, reservation in ordered:
-        old_start = reservation["start"]
-        old_finish = reservation["finish"]
-
-        # A reservation that has already started keeps its original
-        # estimated finish time. Queued reservations are shifted as needed.
-        if old_start <= now:
-            new_start = old_start
-            new_finish = max(old_finish, now)
-        else:
-            new_start = max(previous_finish, now)
-            new_finish = new_start + reservation["service_time"]
-
-        reservation["start"] = new_start
-        reservation["finish"] = new_finish
-        previous_finish = new_finish
-
-
-def get_candidates(min_map50_95):
+def get_candidates(task):
     candidates = []
-    now = time.monotonic()
+
+    min_quality = task["min_quality"]
+    attempted_nodes = set(task["attempted_nodes"])
 
     with scheduler_lock:
         for node_name, node in NODES.items():
@@ -183,21 +205,10 @@ def get_candidates(min_map50_95):
             if not node["online"]:
                 continue
 
-            rebuild_reservations(node)
+            if node_name in attempted_nodes:
+                continue
 
-            reservations = node["reservations"].values()
-
-            node_available_at = max(
-                [now] + [
-                    reservation["finish"]
-                    for reservation in reservations
-                ]
-            )
-
-            queue_delay_ms = max(
-                0.0,
-                (node_available_at - now) * 1000.0
-            )
+            eligible_configs = []
 
             for config in node["available_configs"]:
 
@@ -209,179 +220,254 @@ def get_candidates(min_map50_95):
                 if quality is None or latency is None:
                     continue
 
-                if quality < min_map50_95:
+                if quality < min_quality:
                     continue
 
                 communication = COMMUNICATION_MS[node_name]
 
-                service_time_ms = latency + communication
-
-                candidates.append({
+                eligible_configs.append({
                     "device": node_name,
                     "model": model,
                     "resolution": resolution,
                     "quality": quality,
                     "estimated_inference_ms": latency,
                     "estimated_communication_ms": communication,
-                    "estimated_queue_ms": queue_delay_ms,
-                    "predicted_finish_ms": (
-                        queue_delay_ms + service_time_ms
-                    )
+                    "predicted_finish_ms": latency + communication
                 })
 
-    candidates.sort(
-        key=lambda item: item["predicted_finish_ms"]
-    )
+            if eligible_configs:
+                best_config = min(
+                    eligible_configs,
+                    key=lambda item: item["predicted_finish_ms"]
+                )
+
+                candidates.append(best_config)
 
     return candidates
 
 
-def reserve_node(candidate):
-    node_name = candidate["device"]
-
-    service_time_ms = (
-        candidate["estimated_inference_ms"]
-        + candidate["estimated_communication_ms"]
-    )
-
-    service_time = service_time_ms / 1000.0
-    reservation_id = str(uuid.uuid4())
-
-    with scheduler_lock:
-        node = NODES[node_name]
-
-        rebuild_reservations(node)
-
-        now = time.monotonic()
-
-        previous_finish = max(
-            [now] + [
-                reservation["finish"]
-                for reservation in node["reservations"].values()
-            ]
-        )
-
-        start = previous_finish
-        finish = start + service_time
-
-        node["reservations"][reservation_id] = {
-            "start": start,
-            "finish": finish,
-            "service_time": service_time
-        }
-
-    return reservation_id
-
-
-def release_node(node_name, reservation_id):
-    with scheduler_lock:
-        node = NODES[node_name]
-
-        node["reservations"].pop(
-            reservation_id,
-            None
-        )
-
-        rebuild_reservations(node)
-
-
-
-
-def update_profiles(
-    node_name,
-    config,
-    measured_inference_ms,
-    measured_round_trip_ms
-):
-	pass
-
 # --------------------------------------------------
-# INFERENCE DISPATCH
+# CENTRAL DISPATCHER
 # --------------------------------------------------
 
-def dispatch_inference(
-    image_bytes,
-    image_name,
-    task_id,
-    min_map50_95
-):
-    refresh_nodes()
+async def dispatch_loop():
 
-    with scheduler_lock:
-        candidates = get_candidates(min_map50_95)
-
-        if not candidates:
-            raise HTTPException(
-                status_code=503,
-                detail="No online node has a suitable configuration"
-            )
-        first_reservation_id = reserve_node(candidates[0])
-
-    attempted = set()
-    errors = []
-
-    for candidate in candidates:
-
-        node_name = candidate["device"]
-        config = (
-            candidate["model"],
-            candidate["resolution"]
-        )
-
-        if (node_name, config) in attempted:
-            continue
-
-        attempted.add((node_name, config))
-
-        if candidate is candidates[0]:
-            reservation_id = first_reservation_id
-        else:
-            with scheduler_lock:
-                reservation_id = reserve_node(candidate)
-
-        node_url = NODES[node_name]["url"]
-
-        request_started = time.perf_counter()
+    while True:
+        task = await central_queue.get()
 
         try:
-            response = requests.post(
-                f"{node_url}/infer",
-                files={
-                    "file": (
-                        image_name,
-                        image_bytes,
-                        mimetypes.guess_type(image_name)[0]
-                        or "application/octet-stream"
+            while True:
+
+                await refresh_nodes_if_needed()
+
+                candidates = get_candidates(task)
+
+                idle_candidates = [
+                    candidate
+                    for candidate in candidates
+                    if not NODES[candidate["device"]]["busy"]
+                ]
+
+                # Select the fastest eligible idle node.
+                if idle_candidates:
+
+                    selected = min(
+                        idle_candidates,
+                        key=lambda item: item["predicted_finish_ms"]
                     )
-                },
-                data={
-                    "model": candidate["model"],
-                    "resolution": candidate["resolution"],
-                    "task_id": task_id
-                },
-                timeout=120
+
+                    node_name = selected["device"]
+
+                    NODES[node_name]["busy"] = True
+
+                    now = time.monotonic()
+
+                    if task["first_assigned_at"] is None:
+                        task["first_assigned_at"] = now
+                        task["queue_wait_ms"] = (
+                            now - task["arrival_time"]
+                        ) * 1000.0
+                    else:
+                        task["retry_wait_ms"] += (
+                            now - task["last_requeued_at"]
+                        ) * 1000.0
+
+
+                    assigned_monotonic = time.monotonic()
+
+                    attempt = {
+                        "device": node_name,
+                        "model": selected["model"],
+                        "resolution": selected["resolution"],
+                        "assigned_at": time.time(),
+                        "assigned_monotonic": assigned_monotonic,
+                        "worker_started_monotonic": None,
+                        "request_started_monotonic": None,
+                        "request_finished_monotonic": None,
+                        "worker_finished_monotonic": None,
+                        "worker_queue_wait_ms": None,
+                        "worker_service_ms": None,
+                        "http_round_trip_ms": None,
+                        "inference_time_ms": None,
+                        "status": "ASSIGNED"
+                    }
+
+                    task["attempts"].append(attempt)
+                    task["current_attempt"] = attempt
+
+                    task["assigned_node"] = node_name
+                    task["assigned_config"] = {
+                        "model": selected["model"],
+                        "resolution": selected["resolution"]
+                    }
+
+                    task["status"] = "ASSIGNED"
+
+                    task["predicted_finish_ms"] = (
+                        task["queue_wait_ms"]
+                        + selected["predicted_finish_ms"]
+                    )
+
+                    task["assignment_history"].append({
+                        "device": node_name,
+                        "model": selected["model"],
+                        "resolution": selected["resolution"],
+                        "assigned_at": time.time()
+                    })
+
+                    await worker_queues[node_name].put({
+                        "task": task,
+                        "candidate": selected
+                    })
+
+                    break
+
+                # No remaining online node supports this task.
+                all_nodes_online = all(
+                    node["online"]
+                    for node in NODES.values()
+                )
+
+                if not candidates and all_nodes_online:
+
+                    task["status"] = "FAILED"
+                    task["error"] = (
+                        "No remaining online node has a suitable "
+                        "configuration for this task"
+                    )
+
+                    if not task["future"].done():
+                        task["future"].set_exception(
+                            HTTPException(
+                                status_code=503,
+                                detail=task["error"]
+                            )
+                        )
+
+                    break
+
+                # Wait for a worker to become free or a node to recover.
+                node_state_changed.clear()
+
+                # Recheck after clearing the event to avoid a lost wake-up.
+                candidates = get_candidates(task)
+
+                if any(
+                    not NODES[c["device"]]["busy"]
+                    for c in candidates
+                ):
+                    continue
+
+                try:
+                    await asyncio.wait_for(
+                        node_state_changed.wait(),
+                        timeout=HEALTH_REFRESH_INTERVAL
+                    )
+                except asyncio.TimeoutError:
+                    pass
+
+        finally:
+            central_queue.task_done()
+
+
+# --------------------------------------------------
+# NODE WORKER
+# --------------------------------------------------
+
+async def node_worker(node_name):
+
+    node_queue = worker_queues[node_name]
+    node = NODES[node_name]
+
+    while True:
+        item = await node_queue.get()
+
+        task = item["task"]
+        candidate = item["candidate"]
+        attempt = task["current_attempt"]
+
+        worker_started = time.monotonic()
+
+        node["active_tasks"] += 1
+        node["max_active_tasks"] = max(
+            node["max_active_tasks"],
+            node["active_tasks"]
+        )
+
+        node["busy_since"] = worker_started
+
+        attempt["worker_started_monotonic"] = worker_started
+        attempt["worker_queue_wait_ms"] = (
+            worker_started - attempt["assigned_monotonic"]
+        ) * 1000.0
+
+        try:
+            task["status"] = "RUNNING"
+            task["started_at"] = time.time()
+
+            attempt["request_started_monotonic"] = time.monotonic()
+
+            result = await run_in_threadpool(
+                send_inference_request,
+                node_name,
+                candidate,
+                task
             )
 
-            response.raise_for_status()
-            result = response.json()
+            request_finished = time.monotonic()
 
             round_trip_ms = (
-                time.perf_counter() - request_started
+                request_finished -
+                attempt["request_started_monotonic"]
             ) * 1000.0
 
-            inference_ms = float(
-                result["inference_time_ms"]
-            )
+            inference_ms = float(result["inference_time_ms"])
 
-            update_profiles(
-                node_name,
-                config,
-                inference_ms,
-                round_trip_ms
-            )
+            worker_finished = time.monotonic()
 
-            return {
-                "task_id": task_id,
+            worker_service_ms = (
+                worker_finished - worker_started
+            ) * 1000.0
+
+            attempt["request_finished_monotonic"] = request_finished
+            attempt["worker_finished_monotonic"] = worker_finished
+            attempt["http_round_trip_ms"] = round_trip_ms
+            attempt["worker_service_ms"] = worker_service_ms
+            attempt["inference_time_ms"] = inference_ms
+            attempt["status"] = "COMPLETED"
+
+            node["completed_tasks"] += 1
+            node["total_inference_ms"] += inference_ms
+            node["total_http_ms"] += round_trip_ms
+
+            completed_at = time.time()
+            completed_monotonic = time.monotonic()
+
+            task["status"] = "COMPLETED"
+            task["completed_at"] = completed_at
+
+            task["result"] = {
+                "task_id": task["task_id"],
                 "scheduler": "central-laptop",
                 "device": result["device"],
                 "model": result["model"],
@@ -389,76 +475,226 @@ def dispatch_inference(
                 "image_name": result["image_name"],
                 "image_width": result["image_width"],
                 "image_height": result["image_height"],
+
                 "quality_map50_95": candidate["quality"],
+
                 "predicted_finish_ms": round(
-                    candidate["predicted_finish_ms"],
+                    task["predicted_finish_ms"],
                     3
                 ),
-                "inference_time_ms": inference_ms,
+
+                "queue_wait_ms": round(
+                    task["queue_wait_ms"],
+                    3
+                ),
+
+                "worker_queue_wait_ms": round(
+                    attempt["worker_queue_wait_ms"],
+                    3
+                ),
+
+                "retry_wait_ms": round(
+                    task["retry_wait_ms"],
+                    3
+                ),
+
+                "worker_service_ms": round(
+                    worker_service_ms,
+                    3
+                ),
+
+                "inference_time_ms": round(
+                    inference_ms,
+                    3
+                ),
+
                 "scheduler_round_trip_ms": round(
                     round_trip_ms,
                     3
                 ),
+
                 "non_inference_overhead_ms": round(
                     max(0.0, round_trip_ms - inference_ms),
                     3
                 ),
+
+                "total_completion_time_ms": round(
+                    (completed_monotonic - task["arrival_time"]) * 1000.0,
+                    3
+                ),
+
                 "detection_count": result["detection_count"],
                 "detections": result["detections"],
-                "fallback_used": len(attempted) > 1
+
+                "fallback_used": len(task["attempted_nodes"]) > 0,
+
+                "attempt_count": len(task["attempts"]),
+                "attempts": [
+                    {
+                        key: value
+                        for key, value in attempt_record.items()
+                        if not key.endswith("_monotonic")
+                    }
+                    for attempt_record in task["attempts"]
+                ]
             }
 
-        except requests.RequestException as error:
-            errors.append(
+            if not task["future"].done():
+                task["future"].set_result(task["result"])
+
+        except Exception as error:
+
+            node["failed_attempts"] += 1
+
+            attempt["worker_finished_monotonic"] = time.monotonic()
+            attempt["worker_service_ms"] = (
+                attempt["worker_finished_monotonic"] - worker_started
+            ) * 1000.0
+            attempt["status"] = "FAILED"
+            attempt["error"] = str(error)
+
+            task["attempted_nodes"].add(node_name)
+
+            task["errors"].append(
                 f"{node_name}: {str(error)}"
             )
 
-        except (KeyError, ValueError) as error:
-            errors.append(
-                f"{node_name}: invalid worker response: {str(error)}"
-            )
+            task["status"] = "RETRYING"
+            task["last_requeued_at"] = time.monotonic()
+
+            try:
+                central_queue.put_nowait(task)
+
+            except asyncio.QueueFull:
+
+                task["status"] = "FAILED"
+                task["error"] = "Central queue is full during retry"
+
+                if not task["future"].done():
+                    task["future"].set_exception(
+                        HTTPException(
+                            status_code=503,
+                            detail=task["error"]
+                        )
+                    )
 
         finally:
-            release_node(node_name, reservation_id)
 
-    raise HTTPException(
-        status_code=502,
-        detail={
-            "message": "All candidate inference attempts failed",
-            "errors": errors
-        }
+            worker_finished = time.monotonic()
+
+            node["total_busy_ms"] += (
+                worker_finished - worker_started
+            ) * 1000.0
+
+            node["active_tasks"] -= 1
+            node["busy_since"] = None
+
+            task["finished_at"] = (
+                time.time()
+                if task["status"] == "COMPLETED"
+                else None
+            )
+
+            node["busy"] = False
+
+            node_queue.task_done()
+
+            node_state_changed.set()
+
+# --------------------------------------------------
+# HTTP INFERENCE REQUEST
+# --------------------------------------------------
+
+def send_inference_request(node_name, candidate, task):
+
+    node_url = NODES[node_name]["url"]
+
+    response = requests.post(
+        f"{node_url}/infer",
+        files={
+            "file": (
+                task["image_name"],
+                task["image_bytes"],
+                mimetypes.guess_type(task["image_name"])[0]
+                or "application/octet-stream"
+            )
+        },
+        data={
+            "model": candidate["model"],
+            "resolution": candidate["resolution"],
+            "task_id": task["task_id"]
+        },
+        timeout=120
     )
-# -------------------------------------------------
-# SCHEDULER HEALTH
-# --------------------------------------------------
 
-@app.get("/health")
-def health():
-    refresh_nodes()
+    response.raise_for_status()
 
-    return {
-        "status": "online",
-        "scheduler": "central-laptop",
-        "nodes": {
-            name: {
-                "online": node["online"],
-                "available_configs": [
-                    {
-                        "model": model,
-                        "resolution": resolution
-                    }
-                    for model, resolution in sorted(
-                        node["available_configs"]
-                    )
-                ]
-            }
-            for name, node in NODES.items()
-        }
-    }
+    result = response.json()
+
+    required_fields = [
+        "device",
+        "model",
+        "resolution",
+        "image_name",
+        "image_width",
+        "image_height",
+        "inference_time_ms",
+        "detection_count",
+        "detections"
+    ]
+
+    for field in required_fields:
+        if field not in result:
+            raise ValueError(
+                f"Worker response missing field: {field}"
+            )
+
+    return result
 
 
 # --------------------------------------------------
-# SCHEDULED INFERENCE ENDPOINT
+# APPLICATION LIFECYCLE
+# --------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app):
+
+    global dispatcher_task
+    global worker_tasks
+
+    await refresh_nodes_if_needed(force=True)
+
+    dispatcher_task = asyncio.create_task(
+        dispatch_loop()
+    )
+
+    worker_tasks = [
+        asyncio.create_task(node_worker(node_name))
+        for node_name in NODES
+    ]
+
+    yield
+
+    dispatcher_task.cancel()
+
+    for worker in worker_tasks:
+        worker.cancel()
+
+    await asyncio.gather(
+        dispatcher_task,
+        *worker_tasks,
+        return_exceptions=True
+    )
+
+
+app = FastAPI(
+    title="SAR Edge Scheduler",
+    lifespan=lifespan
+)
+
+
+# --------------------------------------------------
+# TASK SUBMISSION
 # --------------------------------------------------
 
 @app.post("/infer")
@@ -467,6 +703,7 @@ async def infer(
     min_map50_95: float = Form(0.60),
     task_id: str = Form(default=None)
 ):
+
     if not 0.0 <= min_map50_95 <= 1.0:
         raise HTTPException(
             status_code=400,
@@ -489,43 +726,227 @@ async def infer(
 
     task_id = task_id or str(uuid.uuid4())
 
-    return await run_in_threadpool(
-        dispatch_inference,
-        image_bytes,
-        file.filename or "image.png",
-        task_id,
-        min_map50_95
-    )
-    
+    if task_id in task_registry:
+        raise HTTPException(
+            status_code=409,
+            detail="task_id already exists"
+        )
+
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    task = {
+        "task_id": task_id,
+        "image_name": file.filename or "image.png",
+        "image_bytes": image_bytes,
+        "min_quality": min_map50_95,
+
+        "status": "QUEUED",
+
+        "arrival_time": time.monotonic(),
+        "submitted_at": time.time(),
+
+        "first_assigned_at": None,
+        "started_at": None,
+        "completed_at": None,
+        "finished_at": None,
+
+        "queue_wait_ms": 0.0,
+        "retry_wait_ms": 0.0,
+
+        "assigned_node": None,
+        "assigned_config": None,
+        "predicted_finish_ms": None,
+
+        "attempted_nodes": set(),
+        "assignment_history": [],
+        "attempts": [],
+        "current_attempt": None,
+        "errors": [],
+
+        "future": future,
+        "result": None,
+    "error": None
+    }
+    task_registry[task_id] = task
+
+    try:
+        central_queue.put_nowait(task)
+
+    except asyncio.QueueFull:
+        task_registry.pop(task_id, None)
+
+        raise HTTPException(
+            status_code=503,
+            detail="Central task queue is full"
+        )
+
+    # Wait for completion without cancelling the queued task
+    # if the client disconnects.
+    return await asyncio.shield(future)
+
+
+# --------------------------------------------------
+# TASK STATUS
+# --------------------------------------------------
+
+@app.get("/task/{task_id}")
+def get_task_status(task_id: str):
+
+    task = task_registry.get(task_id)
+
+    if task is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Task not found"
+        )
+
+    return {
+        "task_id": task_id,
+        "status": task["status"],
+        "assigned_node": task["assigned_node"],
+        "assigned_config": task["assigned_config"],
+        "min_quality": task["min_quality"],
+        "queue_wait_ms": round(task["queue_wait_ms"], 3),
+        "retry_wait_ms": round(task["retry_wait_ms"], 3),
+        "assignment_history": task["assignment_history"],
+        "attempts": [
+			{
+				key: value
+				for key, value in attempt.items()
+				if not key.endswith("_monotonic")
+			}
+			for attempt in task["attempts"]
+		],
+        "errors": task["errors"],
+        "result": task["result"],
+        "error": task["error"]
+    }
+
+
+# --------------------------------------------------
+# QUEUE STATUS
+# --------------------------------------------------
+
+@app.get("/queue")
+def queue_status():
+
+    return {
+        "central_queue_length": central_queue.qsize(),
+        "maximum_queue_length": MAX_PENDING_TASKS,
+
+        "nodes": {
+			name: {
+				"online": node["online"],
+				"busy": node["busy"],
+				"active_tasks": node["active_tasks"],
+				"max_active_tasks": node["max_active_tasks"],
+				"completed_tasks": node["completed_tasks"],
+				"failed_attempts": node["failed_attempts"],
+				"total_inference_ms": round(
+				    node["total_inference_ms"], 3
+				),
+				"total_http_ms": round(
+				    node["total_http_ms"], 3
+				),
+				"total_busy_ms": round(
+				    node["total_busy_ms"], 3
+				),
+				"utilization_percent": round(
+				    100.0 * node["total_busy_ms"] /
+				    max(
+				        1.0,
+				        (time.monotonic() - scheduler_started_monotonic) * 1000.0
+				    ),
+				    2
+				),
+				"worker_queue_length": worker_queues[name].qsize(),
+				"available_configs": [
+				    {
+				        "model": model,
+				        "resolution": resolution
+				    }
+				    for model, resolution in sorted(
+				        node["available_configs"]
+				    )
+				]
+			}
+			for name, node in NODES.items()
+		},
+
+        "task_counts": {
+            status: sum(
+                1
+                for task in task_registry.values()
+                if task["status"] == status
+            )
+            for status in [
+                "QUEUED",
+                "ASSIGNED",
+                "RUNNING",
+                "RETRYING",
+                "COMPLETED",
+                "FAILED"
+            ]
+        }
+    }
+
+
+# --------------------------------------------------
+# SCHEDULER HEALTH
+# --------------------------------------------------
+
+@app.get("/health")
+async def health():
+
+    await refresh_nodes_if_needed(force=True)
+
+    return {
+        "status": "online",
+        "scheduler": "central-laptop",
+
+        "nodes": {
+            name: {
+                "online": node["online"],
+                "busy": node["busy"],
+                "available_configs": [
+                    {
+                        "model": model,
+                        "resolution": resolution
+                    }
+                    for model, resolution in sorted(
+                        node["available_configs"]
+                    )
+                ]
+            }
+            for name, node in NODES.items()
+        }
+    }
+
+
+# --------------------------------------------------
+# DEBUG STATE
+# --------------------------------------------------
+
 @app.get("/debug/state")
 def debug_state():
-    with scheduler_lock:
-        now = time.monotonic()
 
-        return {
-            "communication_ms": COMMUNICATION_MS,
-            "latency": {
-                node: {
-                    f"{model}_{resolution}": value
-                    for (model, resolution), value in configs.items()
-                }
-                for node, configs in LATENCY.items()
-            },
-            "reservations": {
-                name: {
-                    reservation_id: {
-                        "start_in_ms": round(
-                            (r["start"] - now) * 1000, 3
-                        ),
-                        "finish_in_ms": round(
-                            (r["finish"] - now) * 1000, 3
-                        ),
-                        "service_time_ms": round(
-                            r["service_time"] * 1000, 3
-                        )
-                    }
-                    for reservation_id, r in node["reservations"].items()
-                }
-                for name, node in NODES.items()
+    return {
+        "communication_ms": COMMUNICATION_MS,
+        "latency": {
+            node: {
+                f"{model}_{resolution}": value
+                for (model, resolution), value in configs.items()
             }
+            for node, configs in LATENCY.items()
+        },
+        "queue_length": central_queue.qsize(),
+        "nodes": {
+            name: {
+                "online": node["online"],
+                "busy": node["busy"],
+                "worker_queue_length": worker_queues[name].qsize()
+            }
+            for name, node in NODES.items()
         }
+    }

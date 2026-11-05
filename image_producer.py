@@ -7,7 +7,7 @@ from pathlib import Path
 import requests
 
 
-IMAGE_DIR = Path.home() / "Downloads" / "holdout"
+IMAGE_DIR = IMAGE_DIR = Path.home() / "sar-edge-scheduling" / "holdout"
 SCHEDULER_URL = "http://127.0.0.1:9000/infer"
 RESULTS_DIR = Path(__file__).parent / "results" / "streaming"
 
