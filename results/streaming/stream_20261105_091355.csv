@@ -1,0 +1,11 @@
+task_id,image_name,status,device,model,resolution,quality_map50_95,predicted_finish_ms,inference_time_ms,scheduler_round_trip_ms,detection_count,fallback_used,error
+stream_c4a098897cf0,P0004_0_800_8189_8989.png,success,xavier-nx,m,640,0.691034,39.341,266.483,382.914,6,False,
+stream_f6a8208158d7,P0004_1200_2000_3000_3800.png,success,xavier-nx,m,640,0.691034,39.341,150.217,245.087,2,False,
+stream_44c2cbb29fac,P0004_1200_2000_3600_4400.png,success,xavier-nx,m,640,0.691034,39.341,102.305,192.616,3,False,
+stream_743ac0cefcaf,P0004_1200_2000_4200_5000.png,success,xavier-nx,m,640,0.691034,39.341,76.851,166.028,1,False,
+stream_079a0bd44db1,P0004_1200_2000_4800_5600.png,success,xavier-nx,m,640,0.691034,39.341,62.392,152.245,1,False,
+stream_b1260ada5f94,P0004_1200_2000_5400_6200.png,success,xavier-nx,m,640,0.691034,39.341,62.52,158.254,1,False,
+stream_a3149f283d61,P0004_1800_2600_1800_2600.png,success,xavier-nx,m,640,0.691034,39.341,62.588,153.256,1,False,
+stream_89834c4817cb,P0004_1800_2600_3600_4400.png,success,xavier-nx,m,640,0.691034,39.341,62.631,156.018,4,False,
+stream_71b6bd493442,P0004_1800_2600_4200_5000.png,success,xavier-nx,m,640,0.691034,39.341,62.643,153.854,2,False,
+stream_d9f685b37664,P0004_1800_2600_4800_5600.png,success,xavier-nx,m,640,0.691034,39.341,62.513,145.548,1,False,

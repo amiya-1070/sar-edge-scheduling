@@ -1,0 +1,11 @@
+task_id,image_name,status,device,model,resolution,quality_map50_95,predicted_finish_ms,inference_time_ms,scheduler_round_trip_ms,detection_count,fallback_used,error
+stream_6b6f1f035b8a,P0004_0_800_8189_8989.png,success,orin-nx,n,480,0.607598,16.862,11.997,179.584,6,False,
+stream_e8bfe54b9180,P0004_1200_2000_3000_3800.png,success,orin-nx,n,480,0.607598,16.862,12.026,167.864,2,False,
+stream_aead641f2816,P0004_1200_2000_3600_4400.png,success,orin-nx,n,480,0.607598,16.862,12.005,165.934,3,False,
+stream_7860cf2c317c,P0004_1200_2000_4200_5000.png,success,orin-nx,n,480,0.607598,16.862,12.108,164.058,1,False,
+stream_9249afce9b90,P0004_1200_2000_4800_5600.png,success,orin-nx,n,480,0.607598,16.862,11.961,154.879,1,False,
+stream_f4436f68f3f4,P0004_1200_2000_5400_6200.png,success,orin-nx,n,480,0.607598,16.862,12.052,163.81,1,False,
+stream_7a61c9bf46ea,P0004_1800_2600_1800_2600.png,success,orin-nx,n,480,0.607598,16.862,11.987,164.943,1,False,
+stream_b1a44ce2986c,P0004_1800_2600_3600_4400.png,success,orin-nx,n,480,0.607598,16.862,12.01,164.965,4,False,
+stream_36721a1c28d3,P0004_1800_2600_4200_5000.png,success,orin-nx,n,480,0.607598,16.862,12.014,161.787,2,False,
+stream_e6b16af351ad,P0004_1800_2600_4800_5600.png,success,orin-nx,n,480,0.607598,16.862,12.09,163.749,1,False,
