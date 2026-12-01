@@ -111,6 +111,13 @@ LATENCY = {
     }
 }
 
+# Preferred quality when the system is lightly loaded.
+PREFERRED_QUALITY = 0.65
+
+# Number of active and pending tasks at which the scheduler
+# considers the system fully loaded.
+LOAD_SATURATION_TASKS = 4
+
 
 COMMUNICATION_MS = {
     "orin-nx": 5.0,
@@ -200,51 +207,73 @@ def get_candidates(task):
     attempted_nodes = set(task["attempted_nodes"])
 
     with scheduler_lock:
-        for node_name, node in NODES.items():
+        online_nodes = {
+            name: node
+            for name, node in NODES.items()
+            if node["online"] and name not in attempted_nodes
+        }
 
-            if not node["online"]:
+        active_nodes = sum(
+            1 for node in NODES.values()
+            if node["busy"]
+        )
+
+        available_configs = {
+            node_name: list(node["available_configs"])
+            for node_name, node in online_nodes.items()
+        }
+
+    queued_tasks = central_queue.qsize()
+
+    system_load = active_nodes + queued_tasks + 1
+
+    load_pressure = min(
+        1.0,
+        system_load / LOAD_SATURATION_TASKS
+    )
+
+    preferred_quality = max(
+        min_quality,
+        PREFERRED_QUALITY
+    )
+
+    target_quality = (
+        min_quality
+        + (preferred_quality - min_quality)
+        * (1.0 - load_pressure)
+    )
+
+    for node_name, configs in available_configs.items():
+
+        for config in configs:
+
+            model, resolution = config
+
+            quality = QUALITY.get(config)
+            latency = LATENCY.get(node_name, {}).get(config)
+
+            if quality is None or latency is None:
                 continue
 
-            if node_name in attempted_nodes:
+            # Hard quality constraint.
+            if quality < min_quality:
                 continue
 
-            eligible_configs = []
+            communication = COMMUNICATION_MS[node_name]
 
-            for config in node["available_configs"]:
-
-                model, resolution = config
-
-                quality = QUALITY.get(config)
-                latency = LATENCY.get(node_name, {}).get(config)
-
-                if quality is None or latency is None:
-                    continue
-
-                if quality < min_quality:
-                    continue
-
-                communication = COMMUNICATION_MS[node_name]
-
-                eligible_configs.append({
-                    "device": node_name,
-                    "model": model,
-                    "resolution": resolution,
-                    "quality": quality,
-                    "estimated_inference_ms": latency,
-                    "estimated_communication_ms": communication,
-                    "predicted_finish_ms": latency + communication
-                })
-
-            if eligible_configs:
-                best_config = min(
-                    eligible_configs,
-                    key=lambda item: item["predicted_finish_ms"]
-                )
-
-                candidates.append(best_config)
+            candidates.append({
+                "device": node_name,
+                "model": model,
+                "resolution": resolution,
+                "quality": quality,
+                "estimated_inference_ms": latency,
+                "estimated_communication_ms": communication,
+                "predicted_finish_ms": latency + communication,
+                "load_pressure": load_pressure,
+                "target_quality": target_quality
+            })
 
     return candidates
-
 
 # --------------------------------------------------
 # CENTRAL DISPATCHER
@@ -262,119 +291,146 @@ async def dispatch_loop():
 
                 candidates = get_candidates(task)
 
-                idle_candidates = [
-                    candidate
-                    for candidate in candidates
-                    if not NODES[candidate["device"]]["busy"]
-                ]
+                if not candidates:
 
-                # Select the fastest eligible idle node.
-                if idle_candidates:
-
-                    selected = min(
-                        idle_candidates,
-                        key=lambda item: item["predicted_finish_ms"]
+                    all_nodes_online = all(
+                        node["online"]
+                        for node in NODES.values()
                     )
 
-                    node_name = selected["device"]
+                    if all_nodes_online:
 
-                    NODES[node_name]["busy"] = True
-
-                    now = time.monotonic()
-
-                    if task["first_assigned_at"] is None:
-                        task["first_assigned_at"] = now
-                        task["queue_wait_ms"] = (
-                            now - task["arrival_time"]
-                        ) * 1000.0
-                    else:
-                        task["retry_wait_ms"] += (
-                            now - task["last_requeued_at"]
-                        ) * 1000.0
-
-
-                    assigned_monotonic = time.monotonic()
-
-                    attempt = {
-                        "device": node_name,
-                        "model": selected["model"],
-                        "resolution": selected["resolution"],
-                        "assigned_at": time.time(),
-                        "assigned_monotonic": assigned_monotonic,
-                        "worker_started_monotonic": None,
-                        "request_started_monotonic": None,
-                        "request_finished_monotonic": None,
-                        "worker_finished_monotonic": None,
-                        "worker_queue_wait_ms": None,
-                        "worker_service_ms": None,
-                        "http_round_trip_ms": None,
-                        "inference_time_ms": None,
-                        "status": "ASSIGNED"
-                    }
-
-                    task["attempts"].append(attempt)
-                    task["current_attempt"] = attempt
-
-                    task["assigned_node"] = node_name
-                    task["assigned_config"] = {
-                        "model": selected["model"],
-                        "resolution": selected["resolution"]
-                    }
-
-                    task["status"] = "ASSIGNED"
-
-                    task["predicted_finish_ms"] = (
-                        task["queue_wait_ms"]
-                        + selected["predicted_finish_ms"]
-                    )
-
-                    task["assignment_history"].append({
-                        "device": node_name,
-                        "model": selected["model"],
-                        "resolution": selected["resolution"],
-                        "assigned_at": time.time()
-                    })
-
-                    await worker_queues[node_name].put({
-                        "task": task,
-                        "candidate": selected
-                    })
-
-                    break
-
-                # No remaining online node supports this task.
-                all_nodes_online = all(
-                    node["online"]
-                    for node in NODES.values()
-                )
-
-                if not candidates and all_nodes_online:
-
-                    task["status"] = "FAILED"
-                    task["error"] = (
-                        "No remaining online node has a suitable "
-                        "configuration for this task"
-                    )
-
-                    if not task["future"].done():
-                        task["future"].set_exception(
-                            HTTPException(
-                                status_code=503,
-                                detail=task["error"]
-                            )
+                        task["status"] = "FAILED"
+                        task["error"] = (
+                            "No remaining online node has a suitable "
+                            "configuration for this task"
                         )
 
-                    break
+                        if not task["future"].done():
+                            task["future"].set_exception(
+                                HTTPException(
+                                    status_code=503,
+                                    detail=task["error"]
+                                )
+                            )
 
-                # Wait for a worker to become free or a node to recover.
+                        break
+
+                else:
+
+                    target_quality = candidates[0]["target_quality"]
+
+                    preferred_candidates = [
+                        candidate
+                        for candidate in candidates
+                        if candidate["quality"] >= target_quality
+                    ]
+
+                    # Relax the preferred quality target if necessary,
+                    # but never relax the task's hard quality constraint.
+                    eligible_candidates = (
+                        preferred_candidates
+                        if preferred_candidates
+                        else candidates
+                    )
+
+                    idle_candidates = [
+                        candidate
+                        for candidate in eligible_candidates
+                        if not NODES[candidate["device"]]["busy"]
+                    ]
+
+                    if idle_candidates:
+
+                        selected = min(
+                            idle_candidates,
+                            key=lambda item: item["predicted_finish_ms"]
+                        )
+
+                        node_name = selected["device"]
+
+                        NODES[node_name]["busy"] = True
+
+                        now = time.monotonic()
+
+                        if task["first_assigned_at"] is None:
+                            task["first_assigned_at"] = now
+                            task["queue_wait_ms"] = (
+                                now - task["arrival_time"]
+                            ) * 1000.0
+
+                        else:
+                            task["retry_wait_ms"] += (
+                                now - task["last_requeued_at"]
+                            ) * 1000.0
+
+                        assigned_monotonic = time.monotonic()
+
+                        attempt = {
+                            "device": node_name,
+                            "model": selected["model"],
+                            "resolution": selected["resolution"],
+                            "assigned_at": time.time(),
+                            "assigned_monotonic": assigned_monotonic,
+                            "worker_started_monotonic": None,
+                            "request_started_monotonic": None,
+                            "request_finished_monotonic": None,
+                            "worker_finished_monotonic": None,
+                            "worker_queue_wait_ms": None,
+                            "worker_service_ms": None,
+                            "http_round_trip_ms": None,
+                            "inference_time_ms": None,
+                            "status": "ASSIGNED"
+                        }
+
+                        task["attempts"].append(attempt)
+                        task["current_attempt"] = attempt
+
+                        task["assigned_node"] = node_name
+
+                        task["assigned_config"] = {
+                            "model": selected["model"],
+                            "resolution": selected["resolution"]
+                        }
+
+                        task["status"] = "ASSIGNED"
+
+
+                        
+                        task["predicted_finish_ms"] = selected["predicted_finish_ms"]
+
+                        task["estimated_total_time_ms"] = (
+                            task["queue_wait_ms"]
+                            + selected["predicted_finish_ms"]
+                        )
+
+                        task["assignment_history"].append({
+                            "device": node_name,
+                            "model": selected["model"],
+                            "resolution": selected["resolution"],
+                            "quality": selected["quality"],
+                            "target_quality": selected["target_quality"],
+                            "load_pressure": selected["load_pressure"],
+                            "assigned_at": time.time()
+                        })
+
+                        await worker_queues[node_name].put({
+                            "task": task,
+                            "candidate": selected
+                        })
+
+                        break
+
+                # No suitable idle node currently available.
                 node_state_changed.clear()
 
-                # Recheck after clearing the event to avoid a lost wake-up.
+                # Re-evaluate after clearing the event to avoid
+                # missing a node becoming available.
                 candidates = get_candidates(task)
 
-                if any(
-                    not NODES[c["device"]]["busy"]
-                    for c in candidates
+                if candidates and any(
+                    not NODES[candidate["device"]]["busy"]
+                    for candidate in candidates
                 ):
                     continue
 
@@ -383,12 +439,12 @@ async def dispatch_loop():
                         node_state_changed.wait(),
                         timeout=HEALTH_REFRESH_INTERVAL
                     )
+
                 except asyncio.TimeoutError:
                     pass
 
         finally:
             central_queue.task_done()
-
 
 # --------------------------------------------------
 # NODE WORKER

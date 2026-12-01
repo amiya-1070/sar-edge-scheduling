@@ -1,2 +1,47 @@
+# Python
 __pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
 venv/
+.venv/
+env/
+conda/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa
+id_ed25519
+credentials.json
+secrets.yaml
+
+# Datasets
+datasets/
+data/
+*.zip
+*.tar
+*.tar.gz
+
+# Temporary files
+*.log
+*.tmp
+*.swp
+.DS_Store
+
+# Generated experiment outputs
+runs/
+wandb/
+tensorboard/
+
+# IDE
+.vscode/
+.idea/
+
+.~lock.*

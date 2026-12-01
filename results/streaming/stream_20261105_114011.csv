@@ -1,0 +1,11 @@
+task_id,image_name,status,device,model,resolution,quality_map50_95,predicted_finish_ms,inference_time_ms,scheduler_round_trip_ms,client_elapsed_ms,detection_count,fallback_used,error
+stream_1dd2007846c4,P0004_0_800_8189_8989.png,success,xavier-nx,s,480,0.63968,40.055,2899.786,7466.11,7501.0,6,False,
+stream_22c3fa24941c,P0004_1200_2000_3000_3800.png,success,xavier-nx,s,480,0.63968,44.223,78.929,184.938,229.579,2,False,
+stream_5b93bfb0ab42,P0004_1200_2000_3600_4400.png,success,xavier-nx,s,480,0.63968,24.633,79.178,156.839,179.344,3,False,
+stream_3a54c831cbb5,P0004_1200_2000_4200_5000.png,success,xavier-nx,s,480,0.63968,24.621,45.369,133.126,144.534,1,False,
+stream_680c3c83654e,P0004_1200_2000_4800_5600.png,success,xavier-nx,s,480,0.63968,24.615,31.028,107.235,129.812,1,False,
+stream_a1541684c404,P0004_1200_2000_5400_6200.png,success,xavier-nx,s,480,0.63968,24.623,30.913,117.704,137.009,1,False,
+stream_0caa1374982d,P0004_1800_2600_1800_2600.png,success,xavier-nx,s,480,0.63968,24.618,23.788,106.686,131.01,1,False,
+stream_5e198356a7b2,P0004_1800_2600_3600_4400.png,success,xavier-nx,s,480,0.63968,24.608,23.909,100.21,117.543,4,False,
+stream_f0f3613e1ebb,P0004_1800_2600_4200_5000.png,success,xavier-nx,s,480,0.63968,24.629,23.758,109.048,129.557,2,False,
+stream_2e771189fb23,P0004_1800_2600_4800_5600.png,success,xavier-nx,s,480,0.63968,24.641,23.83,105.817,129.155,1,False,
